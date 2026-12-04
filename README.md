@@ -4,8 +4,7 @@ An interactive dashboard for workforce strategy, HR, and organizational planning
 
 ## Links
 
-- **App:** [Source (`app.py`)](app.py) · [Run locally](#run-locally). No public deployment URL is currently recorded.
-- **Demo video:** No shareable recording link is currently available. The [demo script](demo_video_script.md) is provided.
+- **App:** [Source (`app.py`)](app.py) · [Run locally](#run-locally).
 - **Repository:** [dso576 project](https://github.com/scha2005/dso576/tree/Sumedha)
 
 ## Run locally
