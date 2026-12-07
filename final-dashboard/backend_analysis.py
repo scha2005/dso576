@@ -39,6 +39,7 @@ SCORE_COMPONENTS = {
     "growth": ("employment_growth_pct", 0.15),
     "openings": ("annual_openings", 0.15),
 }
+DEFAULT_SCORE_WEIGHTS = {name: weight for name, (_, weight) in SCORE_COMPONENTS.items()}
 
 
 class DataValidationError(ValueError):
@@ -277,7 +278,7 @@ def validate_spec_alignment(
 def load_occupation_data(path: str | Path) -> pd.DataFrame:
     """Load and validate canonical occupation data."""
 
-    df = pd.read_csv(path, dtype={"soc_code": "string", "major_group_code": "string"})
+    df = pd.read_csv(path, encoding="utf-8-sig", dtype={"soc_code": "string", "major_group_code": "string"})
     numeric = [
         "observed_exposure", "mapped_task_count",
         "positive_penetration_task_count", "positive_penetration_task_pct",
@@ -296,6 +297,7 @@ def load_task_data(path: str | Path) -> pd.DataFrame:
 
     df = pd.read_csv(
         path,
+        encoding="utf-8-sig",
         dtype={"onet_soc_code": "string", "soc_code": "string", "task_id": "string"},
     )
     _validate_task_data(df)
@@ -409,7 +411,33 @@ def filter_occupations(
     return result.reset_index(drop=True)
 
 
-def add_priority_score(occupations: pd.DataFrame) -> pd.DataFrame:
+def normalize_score_weights(weights: Optional[Mapping[str, float]] = None) -> dict[str, float]:
+    """Validate and normalize score weights to proportions totaling one."""
+
+    supplied = DEFAULT_SCORE_WEIGHTS if weights is None else weights
+    if not isinstance(supplied, Mapping) or set(supplied) != set(SCORE_COMPONENTS):
+        raise ValueError(f"weights must contain exactly {sorted(SCORE_COMPONENTS)}")
+    numeric: dict[str, float] = {}
+    for name, value in supplied.items():
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"weight {name!r} must be a finite nonnegative number")
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"weight {name!r} must be a finite nonnegative number") from None
+        if not np.isfinite(parsed) or parsed < 0:
+            raise ValueError(f"weight {name!r} must be a finite nonnegative number")
+        numeric[name] = parsed
+    total = sum(numeric.values())
+    if total <= 0:
+        raise ValueError("at least one score weight must be greater than zero")
+    return {name: value / total for name, value in numeric.items()}
+
+
+def add_priority_score(
+    occupations: pd.DataFrame,
+    weights: Optional[Mapping[str, float]] = None,
+) -> pd.DataFrame:
     """Add within-view percentiles and weighted score contributions."""
 
     result = occupations.copy()
@@ -422,7 +450,9 @@ def add_priority_score(occupations: pd.DataFrame) -> pd.DataFrame:
     result["priority_score_available"] = complete
     contributions = []
 
-    for name, (source, weight) in SCORE_COMPONENTS.items():
+    normalized_weights = normalize_score_weights(weights)
+    for name, (source, _) in SCORE_COMPONENTS.items():
+        weight = normalized_weights[name]
         percentile = f"{name}_percentile"
         contribution = f"{name}_contribution"
         result[percentile] = np.nan
@@ -443,13 +473,14 @@ def rank_occupations(
     occupations: pd.DataFrame,
     top_n: Optional[int] = 25,
     include_incomplete: bool = False,
+    weights: Optional[Mapping[str, float]] = None,
 ) -> pd.DataFrame:
     """Score and order eligible occupations using the specified tie breakers."""
 
     if top_n is not None and (isinstance(top_n, (bool, np.bool_)) or not isinstance(top_n, (int, np.integer)) or top_n <= 0):
         raise ValueError("top_n must be a positive integer or None")
 
-    result = add_priority_score(occupations)
+    result = add_priority_score(occupations, weights=weights)
     if not include_incomplete:
         result = result[result["priority_score_available"]]
 
@@ -472,6 +503,42 @@ def rank_occupations(
     return result
 
 
+def rank_stability(occupations: pd.DataFrame, current_weights: Mapping[str, float]) -> pd.DataFrame:
+    """Compare complete-input occupation ranks under selected weight scenarios."""
+
+    current = normalize_score_weights(current_weights)
+    scenarios = {
+        "Current rank": current,
+        "Equal weights rank": {name: 0.25 for name in SCORE_COMPONENTS},
+        "Exposure-only rank": {"exposure": 1, "employment": 0, "growth": 0, "openings": 0},
+        "Exposure + growth rank": {"exposure": 0.5, "employment": 0, "growth": 0.5, "openings": 0},
+    }
+    result: Optional[pd.DataFrame] = None
+    for label, scenario_weights in scenarios.items():
+        ranked = rank_occupations(
+            occupations, top_n=None, include_incomplete=False, weights=scenario_weights
+        )[["soc_code", "occupation_title", "rank"]].rename(columns={"rank": label})
+        result = ranked if result is None else result.merge(
+            ranked[["soc_code", label]], on="soc_code", how="inner", validate="one_to_one"
+        )
+    assert result is not None
+    alternate_columns = [name for name in scenarios if name != "Current rank"]
+    result["Largest rank move"] = result[alternate_columns].sub(result["Current rank"], axis=0).abs().max(axis=1)
+    top20 = result[["Current rank", *alternate_columns]].le(20)
+    top20_hits = top20.sum(axis=1)
+    result["Top-20 status"] = np.select(
+        [top20_hits.eq(len(scenarios)), top20_hits.gt(0)],
+        ["Robust top 20", "Weight-dependent"],
+        default="Outside top 20",
+    )
+    status_order = {"Robust top 20": 0, "Weight-dependent": 1, "Outside top 20": 2}
+    result["_status_order"] = result["Top-20 status"].map(status_order)
+    return result.sort_values(
+        ["_status_order", "Largest rank move", "Current rank"],
+        ascending=[True, False, True], kind="mergesort",
+    ).drop(columns="_status_order").reset_index(drop=True)
+
+
 def calculate_summary_metrics(occupations: pd.DataFrame) -> dict[str, Any]:
     """Return the four starting-view KPI values."""
 
@@ -481,6 +548,54 @@ def calculate_summary_metrics(occupations: pd.DataFrame) -> dict[str, Any]:
         "employment_represented": occupations["employment_base_year"].sum(min_count=1),
         "median_projected_growth_pct": occupations["employment_growth_pct"].median(),
     }
+
+
+def build_key_takeaways(
+    occupations: pd.DataFrame,
+    ranking: Optional[pd.DataFrame] = None,
+    exposure_threshold: float = 0.30,
+) -> list[str]:
+    """Summarize filtered occupations using only available values."""
+
+    if not np.isfinite(exposure_threshold) or not 0 <= exposure_threshold <= 1:
+        raise ValueError("exposure_threshold must be within 0-1")
+    if occupations.empty:
+        return ["No occupations match the current filters."]
+
+    takeaways: list[str] = []
+    group_exposure = occupations.dropna(subset=["observed_exposure"]).groupby(
+        "major_group_title", dropna=True
+    )["observed_exposure"].mean()
+    if not group_exposure.empty:
+        group = group_exposure.idxmax()
+        takeaways.append(
+            f"Highest average observed exposure is in {group} ({group_exposure.max():.1%})."
+        )
+
+    represented = occupations.dropna(subset=["observed_exposure", "employment_base_year"])
+    represented_employment = represented["employment_base_year"].sum(min_count=1)
+    exposed_employment = represented.loc[
+        represented["observed_exposure"] > exposure_threshold, "employment_base_year"
+    ].sum()
+    if pd.notna(represented_employment) and represented_employment > 0:
+        takeaways.append(
+            f"{exposed_employment / represented_employment:.1%} of represented employment is in occupations with exposure above {exposure_threshold:.0%}."
+        )
+
+    modes = occupations["dominant_mode"].dropna().astype(str).str.lower().value_counts()
+    if not modes.empty:
+        mode = modes.index[0]
+        takeaways.append(
+            f"{mode.title()} is the most common dominant mode ({modes.iloc[0]} of {int(modes.sum())} occupations with mode data)."
+        )
+
+    if ranking is not None and not ranking.empty:
+        top = ranking.iloc[0]
+        if pd.notna(top.get("priority_score")):
+            takeaways.append(
+                f"Top current priority is {top['occupation_title']} (SOC {top['soc_code']}), with a score of {top['priority_score']:.1f}."
+            )
+    return takeaways or ["Key measures are unavailable for occupations in this filtered view."]
 
 
 def get_mode_breakdown(occupations: pd.DataFrame) -> pd.DataFrame:
@@ -529,7 +644,8 @@ def get_task_drilldown(
 
 
 def get_occupation_detail(
-    occupations: pd.DataFrame, tasks: pd.DataFrame, soc_code: str
+    occupations: pd.DataFrame, tasks: pd.DataFrame, soc_code: str,
+    weights: Optional[Mapping[str, float]] = None,
 ) -> dict[str, Any]:
     """Return occupation metrics, score components, and tasks."""
 
@@ -539,15 +655,16 @@ def get_occupation_detail(
     if len(selected) > 1:
         raise DataValidationError(f"Duplicate occupation rows for {soc_code}")
 
-    scored = add_priority_score(occupations)
+    normalized_weights = normalize_score_weights(weights)
+    scored = add_priority_score(occupations, weights=normalized_weights)
     row = scored[scored["soc_code"].astype(str) == str(soc_code)].iloc[0]
     components = {
         name: {
             "percentile": row.get(f"{name}_percentile"),
             "contribution": row.get(f"{name}_contribution"),
-            "weight": weight,
+            "weight": normalized_weights[name],
         }
-        for name, (_, weight) in SCORE_COMPONENTS.items()
+        for name in SCORE_COMPONENTS
     }
     return {
         "occupation": row.to_dict(),
@@ -562,6 +679,7 @@ def build_dashboard_outputs(
     filters: Optional[Mapping[str, Any]] = None,
     top_n: Optional[int] = 25,
     include_incomplete: bool = False,
+    weights: Optional[Mapping[str, float]] = None,
 ) -> dict[str, Any]:
     """Load canonical data and create reusable Phase 3 outputs."""
 
@@ -572,7 +690,7 @@ def build_dashboard_outputs(
     tasks = load_task_data(task_path)
     validation = validate_spec_alignment(occupations, tasks)
     eligible = filter_occupations(occupations, **dict(filters or {}))
-    ranking = rank_occupations(eligible, top_n=None, include_incomplete=include_incomplete)
+    ranking = rank_occupations(eligible, top_n=None, include_incomplete=include_incomplete, weights=weights)
     ranking_visual = ranking.copy() if top_n is None else ranking.head(top_n).copy()
 
     return {
